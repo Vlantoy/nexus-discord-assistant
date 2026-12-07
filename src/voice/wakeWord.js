@@ -1,9 +1,12 @@
 /**
- * Vietnamese Wake Word Engine ("Bé ơi...") for OpenJarvis Voice Layer.
+ * Vietnamese Wake Word & Continuous Conversation Session Engine ("Bé ơi..." / "ngắt đi bé")
+ * for OpenJarvis Voice Layer.
  *
- * Ensures casual conversation, background noise, or STT glitches are NEVER
- * forwarded to Muse AI — only utterances intentionally triggered with "Bé ơi..."
- * (or within a short active follow-up window right after a bare "Bé ơi").
+ * Modes:
+ * - SLEEPING (default): Only reacts when utterance starts with "Bé ơi..." (ignores all casual chatter).
+ * - ACTIVE (5-minute sliding window): Triggered by "Bé ơi" or "Bé ơi, <lệnh>". You can talk naturally
+ *   without repeating "Bé ơi" every turn! Auto-sleeps on "ngắt đi bé" / "tắt đi bé" / "nghỉ đi bé"
+ *   OR automatically after 5 minutes (300s) of silence.
  */
 
 export function stripVietnameseDiacritics(str) {
@@ -22,13 +25,14 @@ function normalizeForMatch(str) {
     .trim();
 }
 
-/**
- * Build regexes matching configured wake words at the start of the utterance
- * (optionally preceded by a 1-2 word Vietnamese conversational filler like "à", "ơi", "ê", "này", "hey").
- */
 export class WakeWordMatcher {
-  constructor(wakeWords = ['bé ơi', 'be oi', 'béo ơi', 'bé oi', 'vé ơi', 'em bé ơi']) {
+  constructor(
+    wakeWords = ['bé ơi', 'be oi', 'béo ơi', 'em bé ơi', 'ê bé ơi', 'alo bé ơi'],
+    options = {}
+  ) {
     this.setWakeWords(wakeWords);
+    this.keepSessionActive = options.keepSessionActive ?? true;
+    this.defaultWindowSec = options.windowSeconds ?? 300; // 5 minutes
     this.activeWindows = new Map(); // userId -> expiresAtMs
   }
 
@@ -38,7 +42,6 @@ export class WakeWordMatcher {
       .filter(Boolean);
     this.rawWakeWords = cleaned.length > 0 ? cleaned : ['bé ơi'];
 
-    // Build sorted list (longest first) of normalized wake phrases
     const normalizedSet = new Set();
     for (const w of this.rawWakeWords) {
       const n = normalizeForMatch(w);
@@ -47,7 +50,7 @@ export class WakeWordMatcher {
     this.normalizedWakeWords = Array.from(normalizedSet).sort((a, b) => b.length - a.length);
   }
 
-  openActiveWindow(userId, windowSeconds) {
+  openActiveWindow(userId, windowSeconds = this.defaultWindowSec) {
     if (!userId || !windowSeconds || windowSeconds <= 0) return;
     this.activeWindows.set(userId, Date.now() + windowSeconds * 1000);
   }
@@ -67,37 +70,58 @@ export class WakeWordMatcher {
     return true;
   }
 
+  getActiveSessions() {
+    const now = Date.now();
+    const list = [];
+    for (const [userId, expiresAt] of this.activeWindows.entries()) {
+      if (expiresAt > now) {
+        list.push({ userId, remainingSeconds: Math.round((expiresAt - now) / 1000) });
+      } else {
+        this.activeWindows.delete(userId);
+      }
+    }
+    return list;
+  }
+
   /**
    * Parse a transcribed utterance and decide whether it should trigger NEXUS / Muse AI.
-   *
-   * Returns:
-   * - { matched: false } -> ignore silently (prevents noise / meaningless errors)
-   * - { matched: true, isBareWake: true, wakeWord, rawText } -> user only said "Bé ơi"
-   * - { matched: true, isBareWake: false, wakeWord, command, localAction, rawText } -> ready to route!
    */
-  parse(transcript, userId = null) {
+  parse(transcript, userId = null, windowSeconds = this.defaultWindowSec) {
     const rawText = String(transcript || '').trim();
     if (!rawText) return { matched: false };
 
-    // Map each word in original text to its normalized token so we can slice the original Vietnamese command cleanly
+    const isCurrentlyActive = this.hasActiveWindow(userId);
+
+    // 1. If already in ACTIVE conversation mode, check sleep/mute phrases FIRST (even without "Bé ơi")
+    if (isCurrentlyActive && detectSleepPhrase(rawText)) {
+      this.clearActiveWindow(userId);
+      return {
+        matched: true,
+        isBareWake: false,
+        viaActiveWindow: true,
+        wakeWord: '(sleep-trigger)',
+        command: rawText,
+        localAction: 'sleep_session',
+        rawText,
+      };
+    }
+
     const origWords = rawText.split(/\s+/).filter(Boolean);
     const normWords = origWords.map((w) => normalizeForMatch(w));
 
-    // Optional short leading fillers people naturally say before "Bé ơi"
     const leadingFillers = new Set(['a', 'o', 'oi', 'e', 'nay', 'hey', 'hi', 'alo', 'em', 'ne']);
 
     let startIdx = 0;
     while (startIdx < Math.min(2, normWords.length) && leadingFillers.has(normWords[startIdx])) {
-      // Check if wake word already starts at startIdx (e.g. "em bé ơi")
       if (this._matchAt(normWords, startIdx)) break;
       startIdx++;
     }
 
-    // Match ONLY at the start of the utterance (index 0, or right after a 1-word leading filler)
-    // to prevent accidental triggers in the middle of normal conversation.
+    // Match wake word ONLY at start of utterance (index 0, or right after a 1-word leading filler)
     const candidateIndices = startIdx > 0 ? [0, startIdx] : [0];
 
     for (const idx of candidateIndices) {
+      if (idx >= normWords.length) continue;
       const match = this._matchAt(normWords, idx);
       if (match) {
         const afterWords = origWords.slice(idx + match.wordCount);
@@ -106,7 +130,9 @@ export class WakeWordMatcher {
           .replace(/^[,.:;!?…\-–—\s]+/, '')
           .trim();
 
+        // Bare "Bé ơi" -> wake up & start/refresh 5-minute continuous conversation session
         if (!command) {
+          this.openActiveWindow(userId, windowSeconds);
           return {
             matched: true,
             isBareWake: true,
@@ -118,8 +144,26 @@ export class WakeWordMatcher {
           };
         }
 
-        // Clear any open follow-up window once we got a full command
-        this.clearActiveWindow(userId);
+        // Check if user said "Bé ơi, ngắt đi / nghỉ đi / tắt đi"
+        if (detectSleepPhrase(command)) {
+          this.clearActiveWindow(userId);
+          return {
+            matched: true,
+            isBareWake: false,
+            viaActiveWindow: false,
+            wakeWord: match.wakeWord,
+            command,
+            localAction: 'sleep_session',
+            rawText,
+          };
+        }
+
+        // Keep conversation session alive (sliding 5-min window) or single-shot depending on config
+        if (this.keepSessionActive) {
+          this.openActiveWindow(userId, windowSeconds);
+        } else {
+          this.clearActiveWindow(userId);
+        }
 
         return {
           matched: true,
@@ -133,21 +177,35 @@ export class WakeWordMatcher {
       }
     }
 
-    // Fallback: if the user JUST said bare "Bé ơi" within the active listen window
-    if (this.hasActiveWindow(userId)) {
-      this.clearActiveWindow(userId);
+    // 2. Continuous Conversation Mode: user is already in an active 5-minute session!
+    if (isCurrentlyActive) {
       const command = rawText.replace(/^[,.:;!?…\-–—\s]+/, '').trim();
-      if (command.length >= 2) {
-        return {
-          matched: true,
-          isBareWake: false,
-          viaActiveWindow: true,
-          wakeWord: '(active-window)',
-          command,
-          localAction: detectLocalVoiceAction(command),
-          rawText,
-        };
+      const normCmd = normalizeForMatch(command);
+
+      // Ignore tiny 1-syllable filler grunts ("ừ", "à", "ờ", "hả") so mic noises don't spam Muse
+      const tinyGrumble = new Set(['u', 'uh', 'um', 'a', 'o', 'ha', 'oi', 'da', 'vang', 'ok', 'oke']);
+      if (command.length < 2 || tinyGrumble.has(normCmd)) {
+        // Still keep window alive without forwarding meaningless grunt
+        this.openActiveWindow(userId, windowSeconds);
+        return { matched: false };
       }
+
+      if (this.keepSessionActive) {
+        // Refresh 5-minute sliding timer on every real spoken turn!
+        this.openActiveWindow(userId, windowSeconds);
+      } else {
+        this.clearActiveWindow(userId);
+      }
+
+      return {
+        matched: true,
+        isBareWake: false,
+        viaActiveWindow: true,
+        wakeWord: '(active-session)',
+        command,
+        localAction: detectLocalVoiceAction(command),
+        rawText,
+      };
     }
 
     return { matched: false };
@@ -171,6 +229,61 @@ export class WakeWordMatcher {
     }
     return null;
   }
+}
+
+/**
+ * Natural Vietnamese phrases to end the continuous conversation session and go back to sleep
+ * (waiting for "Bé ơi" again).
+ */
+export function detectSleepPhrase(text) {
+  const norm = normalizeForMatch(text);
+  if (!norm) return false;
+
+  const exactOrPrefix = [
+    'ngat di',
+    'ngat di be',
+    'ngat di em',
+    'ngat mic',
+    'ngat ket noi',
+    'ngat tro chuyen',
+    'tat di be',
+    'tat di em',
+    'tat nghe',
+    'tat mic',
+    'tat tro ly',
+    'nghi di be',
+    'nghi di em',
+    'tam nghi di be',
+    'tam nghi nhe',
+    'ngu di be',
+    'ngu di em',
+    'dung nghe',
+    'ngung nghe',
+    'thoi nhe be',
+    'thoi nha be',
+    'thoi nhe em',
+    'thoi nha em',
+    'thoi khong hoi nua',
+    'khong hoi nua',
+    'xong roi be',
+    'tam biet be',
+    'bye be',
+    'bye bye be',
+    'off di be',
+    'mute di be',
+  ];
+
+  for (const phrase of exactOrPrefix) {
+    if (
+      norm === phrase ||
+      norm.startsWith(`${phrase} `) ||
+      norm.endsWith(` ${phrase}`)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**

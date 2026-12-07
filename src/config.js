@@ -37,8 +37,10 @@ export const config = {
   readMode: (process.env.READ_MODE || 'muse_and_alerts').trim().toLowerCase(),
   voiceForwardPrefix: (process.env.VOICE_FORWARD_PREFIX || '🎙️').trim(),
 
-  wakeWords: parseList(process.env.WAKE_WORDS || 'bé ơi,be oi,béo ơi,bé oi,vé ơi,em bé ơi'),
-  activeListenWindowSec: parseIntSafe(process.env.ACTIVE_LISTEN_WINDOW_SEC, 12),
+  wakeWords: parseList(process.env.WAKE_WORDS || 'bé ơi,be oi,béo ơi,em bé ơi,ê bé ơi,alo bé ơi'),
+  activeListenWindowSec: parseIntSafe(process.env.ACTIVE_LISTEN_WINDOW_SEC, 300),
+  keepSessionActive: parseBool(process.env.KEEP_SESSION_ACTIVE, true),
+  sleepReply: (process.env.SLEEP_REPLY || 'Dạ, em tạm nghỉ đây, cần gì cứ gọi Bé ơi nhé!').trim(),
   allowedSpeakerIds: parseList(process.env.ALLOWED_SPEAKER_IDS),
 
   sttMinDurationMs: parseIntSafe(process.env.STT_MIN_DURATION_MS, 550),

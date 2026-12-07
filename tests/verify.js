@@ -33,24 +33,40 @@ async function runTests() {
   assert.equal(r4.matched, true);
   assert.equal(r4.localAction, 'stop_tts');
 
-  // Non-wake chatter MUST be ignored (zero false positives / zero error spam)
+  // Non-wake chatter MUST be ignored BEFORE session starts (zero false positives / zero error spam)
   for (const noise of ['Alo anh em vào game đi', 'hahaha', 'trời ơi mệt quá', 'hôm nay ăn gì']) {
-    const ignored = matcher.parse(noise, 'u1');
+    const ignored = matcher.parse(noise, 'u_sleep');
     assert.equal(ignored.matched, false, `Should ignore casual chatter: "${noise}"`);
   }
 
-  // Bare "Bé ơi" -> opens active follow-up window
+  // Bare "Bé ơi" -> opens continuous 5-minute conversation session
   const rBare = matcher.parse('Bé ơi', 'u2');
   assert.equal(rBare.matched, true);
   assert.equal(rBare.isBareWake, true);
-  matcher.openActiveWindow('u2', 10);
-  const rFollow = matcher.parse('kể một câu chuyện cười đi', 'u2');
-  assert.equal(rFollow.matched, true);
-  assert.equal(rFollow.viaActiveWindow, true);
-  assert.equal(rFollow.command, 'kể một câu chuyện cười đi');
-  // Window consumed -> next casual speech ignored
-  assert.equal(matcher.parse('cảm ơn nha', 'u2').matched, false);
-  console.log('PASS: Wake Word engine verified!\n');
+
+  // Follow-up turn 1 WITHOUT repeating "Bé ơi"
+  const rFollow1 = matcher.parse('kể một câu chuyện cười đi', 'u2');
+  assert.equal(rFollow1.matched, true);
+  assert.equal(rFollow1.viaActiveWindow, true);
+  assert.equal(rFollow1.command, 'kể một câu chuyện cười đi');
+
+  // Follow-up turn 2 STILL active without "Bé ơi"
+  const rFollow2 = matcher.parse('kể thêm chuyện nữa đi', 'u2');
+  assert.equal(rFollow2.matched, true);
+  assert.equal(rFollow2.viaActiveWindow, true);
+  assert.equal(rFollow2.command, 'kể thêm chuyện nữa đi');
+
+  // Tiny 1-syllable grunt ignored without spamming Muse
+  assert.equal(matcher.parse('ừ', 'u2').matched, false);
+
+  // Sleep phrase ("ngắt đi bé") closes the session cleanly
+  const rSleep = matcher.parse('ngắt đi bé', 'u2');
+  assert.equal(rSleep.matched, true);
+  assert.equal(rSleep.localAction, 'sleep_session');
+
+  // After "ngắt đi bé", casual speech MUST be ignored again!
+  assert.equal(matcher.parse('cảm ơn nha hôm nay vui quá', 'u2').matched, false);
+  console.log('PASS: Wake Word & 5-minute continuous session engine verified!\n');
 
   console.log('=== 2. Testing Text Cleaner & Google TTS Chunker ===');
   const dirty =

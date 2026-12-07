@@ -8,7 +8,7 @@ import OpusScript from 'opusscript';
 import { config, runtimeState } from '../config.js';
 import { GoogleTtsQueue } from './googleTts.js';
 import { transcribeDiscordPcm } from './googleStt.js';
-import { WakeWordMatcher } from './wakeWord.js';
+import { WakeWordMatcher, detectSleepPhrase } from './wakeWord.js';
 
 /**
  * Manages the Discord Voice Channel connection (with native DAVE E2EE via @snazzah/davey),
@@ -23,7 +23,10 @@ export class VoiceManager {
     this.connection = null;
     this.currentChannel = null;
     this.tts = new GoogleTtsQueue();
-    this.wakeMatcher = new WakeWordMatcher(config.wakeWords);
+    this.wakeMatcher = new WakeWordMatcher(config.wakeWords, {
+      keepSessionActive: config.keepSessionActive,
+      windowSeconds: config.activeListenWindowSec,
+    });
 
     this.activeUserStreams = new Set(); // Prevent duplicate simultaneous subscriptions per user
     this._speakingListenerAttached = false;
@@ -61,6 +64,9 @@ export class VoiceManager {
       sttListening: runtimeState.sttListening,
       tts: this.tts.getQueueStatus(),
       wakeWords: this.wakeMatcher.rawWakeWords,
+      keepSessionActive: config.keepSessionActive,
+      activeListenWindowSec: config.activeListenWindowSec,
+      activeSessions: this.wakeMatcher.getActiveSessions(),
     };
   }
 
@@ -308,12 +314,22 @@ export class VoiceManager {
         ? result.alternatives
         : [result.transcript];
 
+    // Prioritize sleep phrase across all STT alternatives when already in an active session
     let parsed = { matched: false };
-    for (const candidate of candidates) {
-      const attempt = this.wakeMatcher.parse(candidate, userId);
-      if (attempt.matched) {
-        parsed = attempt;
-        break;
+    if (this.wakeMatcher.hasActiveWindow(userId)) {
+      const sleepCand = candidates.find((c) => detectSleepPhrase(c));
+      if (sleepCand) {
+        parsed = this.wakeMatcher.parse(sleepCand, userId);
+      }
+    }
+
+    if (!parsed.matched) {
+      for (const candidate of candidates) {
+        const attempt = this.wakeMatcher.parse(candidate, userId);
+        if (attempt.matched) {
+          parsed = attempt;
+          break;
+        }
       }
     }
 
@@ -343,10 +359,10 @@ export class VoiceManager {
       return;
     }
 
-    // Handle instant local voice controls (e.g. "Bé ơi dừng đọc", "Bé ơi đọc lại")
+    // Handle instant local voice controls (e.g. "ngắt đi bé", "dừng đọc", "đọc lại")
     if (parsed.localAction) {
       console.log(`[VoiceControl] ${displayName} -> ${parsed.localAction} ("${parsed.command}")`);
-      this._handleLocalVoiceAction(parsed.localAction);
+      this._handleLocalVoiceAction(parsed.localAction, userId);
       return;
     }
 
@@ -368,8 +384,20 @@ export class VoiceManager {
     });
   }
 
-  _handleLocalVoiceAction(action) {
+  _handleLocalVoiceAction(action, userId = null) {
     switch (action) {
+      case 'sleep_session':
+        this.wakeMatcher.clearActiveWindow(userId);
+        this.stopSpeaking();
+        if (config.sleepReply) {
+          this.speak(config.sleepReply, {
+            priority: true,
+            alreadyClean: true,
+            skipHistory: true,
+            source: 'sleep-ack',
+          });
+        }
+        break;
       case 'stop_tts':
         this.stopSpeaking();
         break;
