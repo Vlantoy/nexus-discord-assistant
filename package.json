@@ -1,0 +1,28 @@
+{
+  "name": "nexus-discord-assistant",
+  "version": "1.0.0",
+  "description": "NEXUS — Personal Cloud AI Assistant combining muse-discord (Muse AI + MCP Bridge) and OpenJarvis (Discord Voice, Google STT, Google TTS, Wake Word 'Bé ơi', Alerts).",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "tunnel": ".\\bin\\cloudflared.exe tunnel --url http://127.0.0.1:3737",
+    "mcp:stdio": "node src/mcp/stdio.js",
+    "test:unit": "node tests/verify.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@discordjs/voice": "^0.19.0",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@snazzah/davey": "^0.1.9",
+    "discord.js": "^14.19.3",
+    "dotenv": "^16.5.0",
+    "libsodium-wrappers": "^0.7.15",
+    "opusscript": "^0.0.8",
+    "prism-media": "^1.3.5",
+    "zod": "^3.25.0"
+  }
+}
